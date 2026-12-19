@@ -588,7 +588,12 @@ app.patch("/donation-request/:id/status", async (req, res) => {
       return res.status(400).json({ message: "Only in-progress donations can be finished" });
     }
 
-    if (request.donor?.userId !== req.user.id && req.user.role !== "admin") {
+    // The assigned donor, an admin or a volunteer can finish the donation.
+    if (
+      request.donor?.userId !== req.user.id &&
+      req.user.role !== "admin" &&
+      req.user.role !== "volunteer"
+    ) {
       return res.status(403).json({ message: "Only the assigned donor can change the status" });
     }
 
