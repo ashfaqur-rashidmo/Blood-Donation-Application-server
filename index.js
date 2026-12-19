@@ -302,6 +302,101 @@ app.get("/stats", async (req, res) => {
   }
 });
 
+// All users (admin) with status filter + pagination
+app.get("/users", async (req, res) => {
+  try {
+    const { status } = req.query;
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 10));
+
+    const filter = {};
+    if (status === "active") filter.banned = { $ne: true };
+    else if (status === "blocked") filter.banned = true;
+    else if (status) return res.status(400).json({ message: "Invalid status" });
+
+    const [data, total] = await Promise.all([
+      usersCollection
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      usersCollection.countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      data: data.map((user) => ({
+        id: String(user._id),
+        name: user.name,
+        email: user.email,
+        image: user.image || null,
+        role: user.role || "donor",
+        status: user.banned === true ? "blocked" : "active",
+      })),
+      total,
+      page,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  } catch (error) {
+    console.error("Error fetching users:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Block / unblock a user
+app.patch("/users/:id/status", async (req, res) => {
+  try {
+    const { status } = req.body;
+    if (!["active", "blocked"].includes(status)) {
+      return res.status(400).json({ message: "status must be active or blocked" });
+    }
+
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).json({ message: "Invalid user id" });
+
+    const result = await usersCollection.updateOne(
+      { _id: id },
+      { $set: { banned: status === "blocked", status } }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    res.status(200).json({ message: `User is now ${status}` });
+  } catch (error) {
+    console.error("Error updating user status:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+// Change a user's role (donor -> volunteer -> admin)
+app.patch("/users/:id/role", async (req, res) => {
+  try {
+    const { role } = req.body;
+    if (!["donor", "volunteer", "admin"].includes(role)) {
+      return res.status(400).json({ message: "Invalid role" });
+    }
+
+    const id = toObjectId(req.params.id);
+    if (!id) return res.status(400).json({ message: "Invalid user id" });
+
+    const result = await usersCollection.updateOne(
+      { _id: id },
+      { $set: { role } }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    res.status(200).json({ message: `User role changed to ${role}` });
+  } catch (error) {
+    console.error("Error updating user role:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
 app.get("/donation-requests", async (req, res) => {
   try {
     const donationRequests = await donationRequestsCollection
