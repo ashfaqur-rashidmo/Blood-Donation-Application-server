@@ -397,14 +397,37 @@ app.patch("/users/:id/role", async (req, res) => {
   }
 });
 
+// All requests (admin / volunteer board) - status filter + pagination
 app.get("/donation-requests", async (req, res) => {
   try {
-    const donationRequests = await donationRequestsCollection
-      .find()
-      .sort({ createdAt: -1 })
-      .toArray();
+    const { status } = req.query;
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 10));
 
-    res.status(200).json(donationRequests.map(publicRequest));
+    const filter = {};
+    if (status) {
+      if (!REQUEST_STATUSES.includes(status)) {
+        return res.status(400).json({ message: "Invalid status" });
+      }
+      filter.status = status;
+    }
+
+    const [data, total] = await Promise.all([
+      donationRequestsCollection
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      donationRequestsCollection.countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      data: data.map(publicRequest),
+      total,
+      page,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
   } catch (error) {
     console.error("Error fetching donation requests:", error);
     res.status(500).json({ message: "Internal server error" });
@@ -436,7 +459,8 @@ app.put("/donation-request/:id", async (req, res) => {
     const request = await donationRequestsCollection.findOne({ _id: id });
     if (!request) return res.status(404).json({ message: "Donation request not found" });
 
-    if (request.requester.userId !== req.user.id) {
+    // The owner or an admin can do this.
+    if (request.requester.userId !== req.user.id && req.user.role !== "admin") {
       return res.status(403).json({ message: "You can only edit your own requests" });
     }
 
@@ -493,7 +517,8 @@ app.delete("/donation-request/:id", async (req, res) => {
     const request = await donationRequestsCollection.findOne({ _id: id });
     if (!request) return res.status(404).json({ message: "Donation request not found" });
 
-    if (request.requester.userId !== req.user.id) {
+    // The owner or an admin can do this.
+    if (request.requester.userId !== req.user.id && req.user.role !== "admin") {
       return res.status(403).json({ message: "You can only delete your own requests" });
     }
 
@@ -563,7 +588,7 @@ app.patch("/donation-request/:id/status", async (req, res) => {
       return res.status(400).json({ message: "Only in-progress donations can be finished" });
     }
 
-    if (request.donor?.userId !== req.user.id) {
+    if (request.donor?.userId !== req.user.id && req.user.role !== "admin") {
       return res.status(403).json({ message: "Only the assigned donor can change the status" });
     }
 
