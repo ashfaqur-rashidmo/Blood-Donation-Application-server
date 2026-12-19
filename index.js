@@ -37,8 +37,113 @@ app.use(cors({
 }));
 app.use(express.json());
 
+// Identify the logged-in user from the Better Auth session cookie.
+// Simple version: read the cookie, find the session and the user in MongoDB.
+// Nothing is blocked - without a session it falls back to a demo user.
+app.use(async (req, res, next) => {
+  try {
+    // Cookie looks like: better-auth.session_token=<token>.<signature>
+    const raw = (req.headers.cookie || "").match(
+      /better-auth\.session_token=([^;]+)/
+    )?.[1];
+    const token = raw && decodeURIComponent(raw).split(".")[0];
+
+    const session = token
+      ? await sessionsCollection.findOne({
+          token,
+          expiresAt: { $gt: new Date() }, // not expired
+        })
+      : null;
+
+    // session.userId can be a string or an ObjectId
+    let user = session && (await usersCollection.findOne({ _id: session.userId }));
+    if (!user && session && ObjectId.isValid(String(session.userId))) {
+      user = await usersCollection.findOne({
+        _id: new ObjectId(String(session.userId)),
+      });
+    }
+
+    req.user = user
+      ? {
+          id: String(user._id),
+          name: user.name,
+          email: user.email,
+          role: user.role || "donor",
+          blocked: user.banned === true,
+        }
+      : {
+          id: "demo-user",
+          name: "Demo User",
+          email: "demo@bloodlink.org",
+          role: "donor",
+          blocked: false,
+        };
+
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+
 const BLOOD_GROUPS = ["A+", "A-", "B+", "B-", "AB+", "AB-", "O+", "O-"];
 const REQUEST_STATUSES = ["pending", "inprogress", "done", "canceled"];
+
+// ---------- helpers (used by the routes below - keep them in this file) ----------
+
+// "6b25..." -> ObjectId (or null when the id is invalid)
+function toObjectId(id) {
+  return ObjectId.isValid(String(id)) ? new ObjectId(String(id)) : null;
+}
+
+// Donor information is only visible while the donation is in progress.
+function publicRequest(request) {
+  if (!request) return request;
+  return {
+    ...request,
+    donor: request.status === "inprogress" ? request.donor : null,
+  };
+}
+
+// Validate the fields shared by create and edit.
+function validateRequestFields(body) {
+  const {
+    recipientName,
+    recipientDistrict,
+    recipientUpazila,
+    hospitalName,
+    fullAddress,
+    bloodGroup,
+    donationDate,
+    donationTime,
+  } = body;
+
+  const required = {
+    recipientName,
+    recipientDistrict,
+    recipientUpazila,
+    hospitalName,
+    fullAddress,
+    bloodGroup,
+    donationDate,
+    donationTime,
+  };
+
+  for (const [field, value] of Object.entries(required)) {
+    if (!value) return `${field} is required`;
+  }
+
+  if (!BLOOD_GROUPS.includes(bloodGroup)) {
+    return `bloodGroup must be one of ${BLOOD_GROUPS.join(", ")}`;
+  }
+
+  if (Number.isNaN(new Date(donationDate).getTime())) {
+    return "donationDate is not a valid date";
+  }
+
+  return null;
+}
+
 
 
 // routes 
@@ -50,7 +155,7 @@ app.get('/', (req, res) => {
 
 // For Donor Role
 // Create donation request
-app.post("/donation-request",  async (req, res) => {
+app.post("/donation-request", async (req, res) => {
   try {
     const requester = req.user;
 
@@ -115,7 +220,7 @@ app.post("/donation-request",  async (req, res) => {
 
 
 // My recent 3 requests (Dashboard home)
-app.get("/donation-requests/recent",  async (req, res) => {
+app.get("/donation-requests/recent", async (req, res) => {
   try {
     const recent = await donationRequestsCollection
       .find({ "requester.userId": req.user.id })
@@ -132,7 +237,71 @@ app.get("/donation-requests/recent",  async (req, res) => {
 
 
 
+// My requests with status filter + pagination (My Donation Requests page)
+app.get("/donation-requests/mine", async (req, res) => {
+  try {
+    const { status } = req.query;
+    const page = Math.max(1, parseInt(req.query.page) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit) || 10));
+
+    const filter = { "requester.userId": req.user.id };
+
+    if (status) {
+      if (!REQUEST_STATUSES.includes(status)) {
+        return res.status(400).json({ message: "Invalid status" });
+      }
+      filter.status = status;
+    }
+
+    const [data, total] = await Promise.all([
+      donationRequestsCollection
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip((page - 1) * limit)
+        .limit(limit)
+        .toArray(),
+      donationRequestsCollection.countDocuments(filter),
+    ]);
+
+    res.status(200).json({
+      data: data.map(publicRequest),
+      total,
+      page,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    });
+  } catch (error) {
+    console.error("Error fetching my donation requests:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
 // All requests (admin / volunteer board)
+// Counters for the dashboard home page
+app.get("/stats", async (req, res) => {
+  try {
+    const [totalDonors, totalRequests, funding] = await Promise.all([
+      // everyone who is a donor (users without a role are donors by default)
+      usersCollection.countDocuments({
+        $or: [{ role: "donor" }, { role: { $exists: false } }, { role: null }],
+      }),
+      donationRequestsCollection.countDocuments(),
+      db
+        .collection("fundings")
+        .aggregate([{ $group: { _id: null, total: { $sum: "$amount" } } }])
+        .toArray(),
+    ]);
+
+    res.status(200).json({
+      totalDonors,
+      totalFunding: funding[0]?.total ?? 0,
+      totalRequests,
+    });
+  } catch (error) {
+    console.error("Error fetching stats:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
 app.get("/donation-requests", async (req, res) => {
   try {
     const donationRequests = await donationRequestsCollection
@@ -311,6 +480,88 @@ app.patch("/donation-request/:id/status", async (req, res) => {
     res.status(200).json({ message: `Donation marked as ${status}` });
   } catch (error) {
     console.error("Error updating donation status:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+
+
+// editable profile information
+app.get("/profile", async (req, res) => {
+  try {
+    // req.user.id is a string - _id in MongoDB is an ObjectId.
+    const user = await usersCollection.findOne({ _id: toObjectId(req.user.id) });
+    if (!user) return res.status(404).json({ message: "User not found" });
+
+    res.status(200).json({
+      name: user.name,
+      email: user.email,
+      role: user.role || "donor",
+      blocked: user.banned === true,
+    });
+  } catch (error) {
+    console.error("Error fetching profile:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+app.put("/profile", async (req, res) => {
+  try {
+    // The email is never changed here.
+    const { name, bloodGroup, district, upazila, image } = req.body;
+
+    if (!name) {
+      return res.status(400).json({ message: "Name is required" });
+    }
+
+    if (bloodGroup && !BLOOD_GROUPS.includes(bloodGroup)) {
+      return res.status(400).json({ message: "Invalid blood group" });
+    }
+
+    const result = await usersCollection.updateOne(
+      { _id: toObjectId(req.user.id) },
+      {
+        $set: {
+          name,
+          bloodGroup: bloodGroup || "",
+          district: district || "",
+          upazila: upazila || "",
+          // Avatar URL from ImageBB (only when a new one was uploaded).
+          ...(image ? { image } : {}),
+        },
+      }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    res.status(200).json({ message: "Profile updated successfully" });
+  } catch (error) {
+    console.error("Error updating profile:", error);
+    res.status(500).json({ message: "Internal server error" });
+  }
+});
+
+
+// Admin routes
+// all-users (admin only)
+app.get("/users", async (req, res) => {
+  try {
+    // if (req.user.role !== "admin") {
+    //   return res.status(403).json({ message: "Only admins can access this route" });
+    // }
+
+    const users = await usersCollection.find().toArray();
+    res.status(200).json(users.map(user => ({
+      id: String(user._id),
+      name: user.name,
+      email: user.email,
+      role: user.role || "donor",
+      blocked: user.banned === true,
+    })));
+  } catch (error) {
+    console.error("Error fetching users:", error);
     res.status(500).json({ message: "Internal server error" });
   }
 });
